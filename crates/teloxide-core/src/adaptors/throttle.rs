@@ -186,31 +186,41 @@ enum ChatIdHash {
 
 impl ChatIdHash {
     fn is_channel_or_supergroup(&self) -> bool {
-        match self {
-            &Self::Id(id) => id.is_channel_or_supergroup(),
-            Self::ChannelUsernameHash(_) => true,
-        }
+        self.kind() == ThrottledChatKind::ChannelOrSupergroup
     }
 
     fn kind(&self) -> ThrottledChatKind {
         match self {
-            &Self::Id(id) if id.is_user() => ThrottledChatKind::Private,
-            &Self::Id(id) if id.is_group() => ThrottledChatKind::Group,
-            Self::Id(_) | Self::ChannelUsernameHash(_) => ThrottledChatKind::ChannelOrSupergroup,
+            &Self::Id(id) => match id.try_to_bare() {
+                Some(BareChatId::User(_)) => ThrottledChatKind::Private,
+                Some(BareChatId::Group(_)) => ThrottledChatKind::Group,
+                Some(BareChatId::Channel(_)) => ThrottledChatKind::ChannelOrSupergroup,
+                None => ThrottledChatKind::Malformed,
+            },
+            Self::ChannelUsernameHash(_) => ThrottledChatKind::ChannelOrSupergroup,
         }
+    }
+
+    /// A malformed id is logged here, once per request, and throttled like a
+    /// private chat rather than taking the worker down.
+    fn of_id(id: ChatId) -> Self {
+        if id.try_to_bare().is_none() {
+            log::error!("Malformed chat id {id}: throttling it as a private chat");
+        }
+        ChatIdHash::Id(id)
     }
 }
 
 impl From<&ChatId> for ChatIdHash {
     fn from(value: &ChatId) -> Self {
-        ChatIdHash::Id(*value)
+        ChatIdHash::of_id(*value)
     }
 }
 
 impl From<&Recipient> for ChatIdHash {
     fn from(value: &Recipient) -> Self {
         match value {
-            Recipient::Id(id) => ChatIdHash::Id(*id),
+            Recipient::Id(id) => ChatIdHash::of_id(*id),
             Recipient::ChannelUsername(username) => {
                 // FIXME: this could probably use a faster hasher, `DefaultHasher` is known to
                 //        be slow (it's not like we _need_ this to be fast, but still)

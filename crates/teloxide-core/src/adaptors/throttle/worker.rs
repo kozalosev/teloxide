@@ -664,6 +664,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn malformed_chat_id_is_let_through() {
+        let waits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&waits);
+        let settings = Settings::default()
+            .on_wait(move |kind, waited| recorded.lock().unwrap().push((kind, waited)));
+        let tx = spawn_worker(settings);
+
+        let malformed = ChatIdHash::from(&ChatId(i64::MIN));
+        let first = enqueue(&tx, malformed).await;
+        tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .expect("the request to a malformed chat id wasn't let through");
+
+        let other = enqueue(&tx, PRIVATE).await;
+        tokio::time::timeout(Duration::from_secs(1), other)
+            .await
+            .expect("the worker stopped after a malformed chat id");
+
+        let kinds: Vec<_> = waits.lock().unwrap().iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [ThrottledChatKind::Malformed, ThrottledChatKind::Private]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn limits_are_answered_while_idle() {
         let (_tx, rx) = mpsc::channel::<QueuedRequest>(1);
         let (info_tx, info_rx) = mpsc::channel(2);

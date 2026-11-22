@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ChatFullInfoPrivate` and `ChatFullInfoPublicChannel` now have the `active_usernames` field, which was dropped on deserialization; `ChatFullInfo::active_usernames` returns it for private chats, supergroups and channels
 
+- `Throttle` no longer panics on a chat id outside every range Telegram assigns: such a request is logged, throttled like a private chat and reported to `Settings::on_wait` as `ThrottledChatKind::Malformed`. The panic killed the worker, so the requests waiting in it panicked too and every later one went unthrottled
+
 - Add local TBA file downloading support in `crate::net::download` ([#1173](https://github.com/teloxide/teloxide/pull/1173))
 
 - Added schema and rust types checking ([#1396](https://github.com/teloxide/teloxide/pull/1396))
