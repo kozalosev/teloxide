@@ -64,15 +64,21 @@ impl ChatId {
     ///
     /// See [`BareChatId`] for more.
     pub(crate) fn to_bare(self) -> BareChatId {
+        self.try_to_bare().unwrap_or_else(|| panic!("malformed chat id: {}", self.0))
+    }
+
+    /// Like [`ChatId::to_bare`], but returns `None` for an id outside every
+    /// range Telegram assigns instead of panicking.
+    pub(crate) fn try_to_bare(self) -> Option<BareChatId> {
         use BareChatId::*;
 
         match self.0 {
-            id @ MIN_MARKED_CHAT_ID..=MAX_MARKED_CHAT_ID => Group(-id as _),
+            id @ MIN_MARKED_CHAT_ID..=MAX_MARKED_CHAT_ID => Some(Group(-id as _)),
             id @ MIN_MARKED_CHANNEL_ID..=MAX_MARKED_CHANNEL_ID => {
-                Channel((MAX_MARKED_CHANNEL_ID - id) as _)
+                Some(Channel((MAX_MARKED_CHANNEL_ID - id) as _))
             }
-            id @ MIN_USER_ID..=MAX_USER_ID => User(UserId(id as _)),
-            id => panic!("malformed chat id: {id}"),
+            id @ MIN_USER_ID..=MAX_USER_ID => Some(User(UserId(id as _))),
+            _ => None,
         }
     }
 }

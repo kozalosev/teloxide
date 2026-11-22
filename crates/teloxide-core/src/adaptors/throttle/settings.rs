@@ -50,6 +50,10 @@ pub enum ThrottledChatKind {
     Private,
     Group,
     ChannelOrSupergroup,
+    /// An id outside every range Telegram assigns. The request is throttled
+    /// under the limits of a private chat, and Telegram will most likely
+    /// refuse it.
+    Malformed,
 }
 
 /// Telegram request limits.
