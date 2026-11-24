@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Add Telegram requests observability hooks
+- `BankCardNumber` and `TonAddress` variants to `MessageEntityKind` (TBA 10.4) [**BC**]
+- `MessageEntityKind::Unknown` for entity types that are not supported yet [**BC**]
 - Support for TBA 9.2 ([#1403](https://github.com/teloxide/teloxide/pull/1403))
   - Add `checklist_task_id` field to `ReplyParameters` struct
   - Add `reply_to_checklist_task_id` field to `Message` struct
@@ -37,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ChatFullInfoPrivate` and `ChatFullInfoPublicChannel` now have the `active_usernames` field, which was dropped on deserialization; `ChatFullInfo::active_usernames` returns it for private chats, supergroups and channels
 
 - `Throttle` no longer panics on a chat id outside every range Telegram assigns: such a request is logged, throttled like a private chat and reported to `Settings::on_wait` as `ThrottledChatKind::Malformed`. The panic killed the worker, so the requests waiting in it panicked too and every later one went unthrottled
+
+- Messages containing entities of a type unknown to `teloxide` (e.g. `bank_card_number`, which Telegram puts on 15-digit numbers such as IMEIs) no longer make the whole update fail to parse
 
 - Add local TBA file downloading support in `crate::net::download` ([#1173](https://github.com/teloxide/teloxide/pull/1173))
 
