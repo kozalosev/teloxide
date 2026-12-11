@@ -542,8 +542,8 @@ mod test {
         ChatBoostUpdated, ChatId, ChatKind, ChatPrivate, ChatPublic, LinkPreviewOptions,
         MaybeAnonymousUser, MediaKind, MediaText, Message, MessageCommon, MessageId, MessageKind,
         MessageReactionCountUpdated, MessageReactionUpdated, PublicChatChannel, PublicChatKind,
-        PublicChatSupergroup, ReactionCount, ReactionType, Update, UpdateId, UpdateKind, User,
-        UserId,
+        PublicChatSupergroup, ReactionCount, ReactionType, TopicId, Update, UpdateId, UpdateKind,
+        User, UserId,
     };
 
     use chrono::DateTime;
@@ -873,6 +873,92 @@ mod test {
             UpdateKind::Error(_) => {}
             _ => panic!("Expected error"),
         }
+    }
+
+    /// The topic of a direct messages chat is identified by the user's id,
+    /// which can be past `i32::MAX`.
+    #[test]
+    fn direct_messages_chat_message() {
+        let json = r#"{
+            "update_id": 1461687205,
+            "message": {
+                "message_id": 1132,
+                "date": 1795359261,
+                "chat": {
+                    "id": -2073675883081,
+                    "title": "Test",
+                    "type": "supergroup",
+                    "is_direct_messages": true
+                },
+                "direct_messages_topic": {
+                    "topic_id": 7243618866,
+                    "user": {"id": 7243618866, "is_bot": false, "first_name": "User"}
+                },
+                "from": {"id": 7243618866, "is_bot": false, "first_name": "User"},
+                "text": "Hi"
+            }
+        }"#;
+
+        let Update { kind, .. } = serde_json::from_str(json).unwrap();
+        let UpdateKind::Message(message) = kind else { panic!("Expected a message: {kind:?}") };
+        let topic = message.direct_messages_topic.expect("no direct messages topic");
+        assert_eq!(topic.topic_id, TopicId(7243618866));
+    }
+
+    /// A channel's reply in its direct messages chat.
+    #[test]
+    fn direct_messages_chat_reply_of_channel() {
+        let json = r#"{
+            "update_id": 1486115537,
+            "message": {
+                "message_id": 2169,
+                "date": 1796142903,
+                "chat": {
+                    "id": -2071371670256,
+                    "title": "Test",
+                    "type": "supergroup",
+                    "is_direct_messages": true
+                },
+                "direct_messages_topic": {
+                    "topic_id": 9039761882,
+                    "user": {"id": 9039761882, "is_bot": false, "first_name": "User"}
+                },
+                "from": {
+                    "id": 136817688,
+                    "is_bot": true,
+                    "first_name": "Channel",
+                    "username": "Channel_Bot"
+                },
+                "sender_chat": {
+                    "id": -1001371670256,
+                    "title": "Test",
+                    "type": "channel",
+                    "username": "test"
+                },
+                "reply_to_message": {
+                    "message_id": 2168,
+                    "date": 1796142893,
+                    "chat": {
+                        "id": -2071371670256,
+                        "title": "Test",
+                        "type": "supergroup",
+                        "is_direct_messages": true
+                    },
+                    "direct_messages_topic": {
+                        "topic_id": 9039761882,
+                        "user": {"id": 9039761882, "is_bot": false, "first_name": "User"}
+                    },
+                    "from": {"id": 9039761882, "is_bot": false, "first_name": "User"},
+                    "text": "Question"
+                },
+                "text": "Answer"
+            }
+        }"#;
+
+        let Update { kind, .. } = serde_json::from_str(json).unwrap();
+        let UpdateKind::Message(message) = kind else { panic!("Expected a message: {kind:?}") };
+        let reply = message.reply_to_message().expect("no reply");
+        assert_eq!(reply.direct_messages_topic, message.direct_messages_topic);
     }
 
     #[test]

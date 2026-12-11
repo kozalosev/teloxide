@@ -686,6 +686,12 @@ mod tests {
         assert_eq!(kinds, [ThrottledChatKind::Malformed, ThrottledChatKind::Private]);
     }
 
+    #[test]
+    fn direct_messages_chat_is_throttled_as_a_supergroup() {
+        let chat = ChatIdHash::from(&ChatId(-2072721738834));
+        assert_eq!(chat.kind(), ThrottledChatKind::ChannelOrSupergroup);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn limits_are_answered_while_idle() {
         let (_tx, rx) = mpsc::channel::<QueuedRequest>(1);
