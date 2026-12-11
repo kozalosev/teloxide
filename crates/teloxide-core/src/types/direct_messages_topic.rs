@@ -9,7 +9,7 @@ use crate::types::User;
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(transparent)]
-pub struct TopicId(pub i32);
+pub struct TopicId(pub i64);
 
 /// Describes a topic of a direct messages chat.
 ///

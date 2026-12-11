@@ -74,7 +74,8 @@ impl ChatId {
 
         match self.0 {
             id @ MIN_MARKED_CHAT_ID..=MAX_MARKED_CHAT_ID => Some(Group(-id as _)),
-            id @ MIN_MARKED_CHANNEL_ID..=MAX_MARKED_CHANNEL_ID => {
+            id @ (MIN_MARKED_CHANNEL_ID..=MAX_MARKED_CHANNEL_ID
+            | MIN_MARKED_MONOFORUM_ID..=MAX_MARKED_MONOFORUM_ID) => {
                 Some(Channel((MAX_MARKED_CHANNEL_ID - id) as _))
             }
             id @ MIN_USER_ID..=MAX_USER_ID => Some(User(UserId(id as _))),
@@ -113,6 +114,10 @@ impl BareChatId {
 const MIN_MARKED_CHANNEL_ID: i64 = -1997852516352;
 const MAX_MARKED_CHANNEL_ID: i64 = -1000000000000;
 const MIN_MARKED_CHAT_ID: i64 = MAX_MARKED_CHANNEL_ID + 1;
+// The direct messages chats of channels, monoforums in TDLib:
+// https://github.com/tdlib/td/blob/master/td/telegram/ChannelId.h
+const MIN_MARKED_MONOFORUM_ID: i64 = MAX_MARKED_CHANNEL_ID - (3000000000000 - 1);
+const MAX_MARKED_MONOFORUM_ID: i64 = MAX_MARKED_CHANNEL_ID - (1000000000000 + (1 << 31) + 1);
 const MAX_MARKED_CHAT_ID: i64 = MIN_USER_ID - 1;
 pub(crate) const MIN_USER_ID: i64 = 0;
 pub(crate) const MAX_USER_ID: i64 = (1 << 40) - 1;
@@ -156,9 +161,29 @@ mod tests {
         // Somewhat random numbers
         let ids =
             [1, 4, 17, 34, 51, 777000, 1000000, 617136926, 1666111087, 1 << 20, (1 << 35) | 123456];
+        // Direct messages chats are channels too, past the range of user ids
+        let monoforum_ids = [1002147483649, 1072721738834, 2999999999999];
+        for x in monoforum_ids {
+            assert_eq!(BareChatId::Channel(x), BareChatId::Channel(x).to_bot_api().to_bare());
+        }
 
         // rust 2021 when :(
         ids.iter().copied().for_each(assert_identity);
+    }
+
+    #[test]
+    fn direct_messages_chats_are_channels() {
+        for id in [-2072721738834, -2002147483649, -3999999999999] {
+            assert!(ChatId(id).is_channel_or_supergroup(), "{id}");
+        }
+    }
+
+    #[test]
+    fn ids_outside_every_range_are_malformed() {
+        // between channels and direct messages chats, and past the latter
+        for id in [-1997852516353, -2002147483648, -4000000000000, i64::MIN] {
+            assert_eq!(ChatId(id).try_to_bare(), None, "{id}");
+        }
     }
 
     #[test]
