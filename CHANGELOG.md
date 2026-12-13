@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `WorkerQueue` and `DispatcherBuilder::worker_queue`, for unbounded worker queues
+  - By default the queue now follows the update listener: 64 updates with long polling, unbounded with a webhook. A full queue used to stop the dispatching of every update, since a webhook listener keeps taking updates however slowly they are handled
+  - `UpdateListener::backpressure` and `StatefulListener::without_backpressure`, which tell the two apart
+- `DispatcherBuilder::on_worker_backlog` and `WorkerBacklog`, which report when the queue of a worker grows to a threshold and when it empties afterwards
 - `MessageToEditHasNoText` variant to `ApiError` ([#1426](https://github.com/teloxide/teloxide/issues/1426))
 - `ParticipantIdInvalid` and `ChatAdminRequired` variants to `ApiError` ([#1349](https://github.com/teloxide/teloxide/issues/1349))
 - Support for TBA 9.2 ([#1403](https://github.com/teloxide/teloxide/pull/1403))

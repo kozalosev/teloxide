@@ -226,7 +226,8 @@ pub fn axum_no_setup(
         (stream, stop_token),
         tuple_first_mut,
         |state: &mut (_, StopToken)| state.1.clone(),
-    );
+    )
+    .without_backpressure();
 
     (listener, stop_flag, app)
 }

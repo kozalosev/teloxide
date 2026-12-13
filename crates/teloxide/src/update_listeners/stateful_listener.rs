@@ -34,6 +34,9 @@ pub struct StatefulListener<St, Assf, Sf, Hauf> {
     /// Must implement `FnMut(&mut St, &mut dyn Iterator<Item =
     /// AllowedUpdate>)`.
     pub hint_allowed_updates: Option<Hauf>,
+
+    /// The value of [`UpdateListener::backpressure`]. `true` by default.
+    pub backpressure: bool,
 }
 
 type Haufn<State> = for<'a, 'b> fn(&'a mut State, &'b mut dyn Iterator<Item = AllowedUpdate>);
@@ -53,7 +56,14 @@ impl<St, Assf, Sf, Hauf> StatefulListener<St, Assf, Sf, Hauf> {
         stop_token: Sf,
         hint_allowed_updates: Option<Hauf>,
     ) -> Self {
-        Self { state, stream, stop_token, hint_allowed_updates }
+        Self { state, stream, stop_token, hint_allowed_updates, backpressure: true }
+    }
+
+    /// Declares that updates don't wait at Telegram while the consumer falls
+    /// behind. See [`UpdateListener::backpressure`].
+    #[must_use]
+    pub fn without_backpressure(self) -> Self {
+        Self { backpressure: false, ..self }
     }
 }
 
@@ -88,5 +98,9 @@ where
         if let Some(f) = &mut self.hint_allowed_updates {
             f(&mut self.state, hint);
         }
+    }
+
+    fn backpressure(&self) -> bool {
+        self.backpressure
     }
 }
