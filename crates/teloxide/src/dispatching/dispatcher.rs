@@ -15,9 +15,9 @@ use either::Either;
 use futures::{
     future::{self, BoxFuture},
     stream::FuturesUnordered,
-    FutureExt as _, StreamExt as _,
+    FutureExt as _, Stream, StreamExt as _,
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::mpsc;
 
 use std::{
     collections::HashMap,
@@ -25,12 +25,43 @@ use std::{
     future::Future,
     hash::Hash,
     ops::{ControlFlow, Deref},
-    pin::pin,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
+    task::{Context, Poll},
 };
+
+const DEFAULT_WORKER_QUEUE_SIZE: usize = 64;
+
+/// The queue in which a worker of [`Dispatcher`] holds the updates it hasn't
+/// handled yet.
+///
+/// See [`DispatcherBuilder::worker_queue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerQueue {
+    /// At most this many updates. When a worker's queue is full, the
+    /// dispatcher waits for a free slot before it takes the next update of any
+    /// key.
+    ///
+    /// ## Panics
+    /// Dispatching panics if the size is 0.
+    Bounded(usize),
+    /// Any number of updates. The dispatcher never waits for a worker.
+    Unbounded,
+}
+
+/// What happened to the backlog of a worker of [`Dispatcher`].
+///
+/// See [`DispatcherBuilder::on_worker_backlog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerBacklog {
+    /// The worker's queue grew to this many updates, the threshold.
+    Reached(usize),
+    /// The worker's queue, which had reached the threshold, is empty again.
+    Cleared,
+}
 
 /// The builder for [`Dispatcher`].
 ///
@@ -44,7 +75,8 @@ pub struct DispatcherBuilder<R, Err, Key> {
     error_handler: Arc<dyn ErrorHandler<Err> + Send + Sync>,
     ctrlc_handler: bool,
     distribution_f: fn(&Update) -> Option<Key>,
-    worker_queue_size: usize,
+    worker_queue: Option<WorkerQueue>,
+    backlog_reporting: Option<BacklogReporting<Key>>,
 }
 
 impl<R, Err, Key> DispatcherBuilder<R, Err, Key>
@@ -99,10 +131,68 @@ where
 
     /// Specifies size of the queue for workers.
     ///
-    /// By default it's 64.
+    /// Same as [`worker_queue`] with [`WorkerQueue::Bounded`].
+    ///
+    /// [`worker_queue`]: DispatcherBuilder::worker_queue
     #[must_use]
     pub fn worker_queue_size(self, size: usize) -> Self {
-        Self { worker_queue_size: size, ..self }
+        self.worker_queue(WorkerQueue::Bounded(size))
+    }
+
+    /// Specifies the queue of each worker.
+    ///
+    /// Updates with the same [distribution key] are handled one at a time, by a
+    /// worker of that key, and the queue holds the ones waiting for their turn.
+    ///
+    /// By default, it depends on the update listener. When the listener has
+    /// [backpressure], such as long polling, the queue holds 64 updates: a key
+    /// whose updates arrive faster than they are handled then slows down the
+    /// requests for new updates. When it hasn't, such as a webhook, the queue
+    /// is unbounded. The updates would pile up in memory anyway, in the
+    /// listener; a bounded queue only decides that they pile up in front of
+    /// the dispatcher, where one slow key holds up the updates of all others.
+    ///
+    /// [distribution key]: DispatcherBuilder::distribution_function
+    /// [backpressure]: UpdateListener::backpressure
+    #[must_use]
+    pub fn worker_queue(self, queue: WorkerQueue) -> Self {
+        Self { worker_queue: Some(queue), ..self }
+    }
+
+    /// Specifies `report`, a function told when the queue of a worker grows to
+    /// `threshold` updates and when it empties afterwards.
+    ///
+    /// `report` is given the worker's [distribution key] and a
+    /// [`WorkerBacklog`]: [`Reached`] when the queue grows to `threshold`,
+    /// then [`Cleared`] once the worker has taken the last update in it. The
+    /// two always alternate, and a key is reported again only after it was
+    /// cleared. Updates without a key are handled concurrently and are never
+    /// reported.
+    ///
+    /// `report` is called while the worker's queue is locked, either by the
+    /// loop that hands updates to the workers or by the worker itself, so it
+    /// must return quickly and must not block.
+    ///
+    /// [`Reached`]: WorkerBacklog::Reached
+    /// [`Cleared`]: WorkerBacklog::Cleared
+    /// [`distribution_function`] resets it, since it changes the type of the
+    /// keys: call this method after it.
+    ///
+    /// [distribution key]: DispatcherBuilder::distribution_function
+    /// [`distribution_function`]: DispatcherBuilder::distribution_function
+    #[must_use]
+    pub fn on_worker_backlog<F>(self, threshold: usize, report: F) -> Self
+    where
+        F: Fn(&Key, WorkerBacklog) + Send + Sync + 'static,
+        Key: Clone + Send + Sync + 'static,
+    {
+        let report = Arc::new(report);
+        let bind: BindBacklogReport<Key> = Arc::new(move |key: &Key| {
+            let report = Arc::clone(&report);
+            let key = key.clone();
+            Arc::new(move |event| report(&key, event))
+        });
+        Self { backlog_reporting: Some(BacklogReporting { threshold, bind }), ..self }
     }
 
     /// Specifies the stack size available to the dispatcher.
@@ -185,7 +275,8 @@ where
             error_handler,
             ctrlc_handler,
             distribution_f: _,
-            worker_queue_size,
+            worker_queue,
+            backlog_reporting: _,
         } = self;
 
         DispatcherBuilder {
@@ -196,7 +287,8 @@ where
             error_handler,
             ctrlc_handler,
             distribution_f: f,
-            worker_queue_size,
+            worker_queue,
+            backlog_reporting: None,
         }
     }
 
@@ -214,7 +306,8 @@ where
             default_handler,
             error_handler,
             distribution_f,
-            worker_queue_size,
+            worker_queue,
+            backlog_reporting,
             ctrlc_handler,
         } = self;
 
@@ -239,11 +332,11 @@ where
             error_handler,
             state: ShutdownToken::new(),
             distribution_f,
-            worker_queue_size,
+            worker_queue,
+            backlog_reporting,
             workers: HashMap::new(),
             default_worker: None,
-            current_number_of_active_workers: Default::default(),
-            max_number_of_active_workers: Default::default(),
+            active_workers: Default::default(),
         };
 
         #[cfg(feature = "ctrlc_handler")]
@@ -279,9 +372,9 @@ pub struct Dispatcher<R, Err, Key> {
     default_handler: DefaultHandler,
 
     distribution_f: fn(&Update) -> Option<Key>,
-    worker_queue_size: usize,
-    current_number_of_active_workers: Arc<AtomicU32>,
-    max_number_of_active_workers: Arc<AtomicU32>,
+    worker_queue: Option<WorkerQueue>,
+    backlog_reporting: Option<BacklogReporting<Key>>,
+    active_workers: ActiveWorkers,
     // Tokio TX channel parts associated with chat IDs that consume updates sequentially.
     workers: HashMap<Key, Worker>,
     // The default TX part that consume updates concurrently.
@@ -292,10 +385,51 @@ pub struct Dispatcher<R, Err, Key> {
     state: ShutdownToken,
 }
 
+// How many workers are handling an update now, and the most there have been.
+#[derive(Clone, Default)]
+struct ActiveWorkers {
+    current: Arc<AtomicU32>,
+    max: Arc<AtomicU32>,
+}
+
 struct Worker {
-    tx: tokio::sync::mpsc::Sender<Update>,
+    tx: WorkerSender,
     handle: tokio::task::JoinHandle<()>,
     is_waiting: Arc<AtomicBool>,
+    queue: Arc<Mutex<QueueState>>,
+    backlog_report: Option<WorkerBacklogReport>,
+}
+
+// Shared by the loop that fills a worker's queue and the worker that empties
+// it, so that the two always see the same length.
+#[derive(Default)]
+struct QueueState {
+    // Updates sent to the worker that it hasn't taken yet.
+    pending: usize,
+    // Whether `Reached` was reported and `Cleared` wasn't yet.
+    backlogged: bool,
+}
+
+struct BacklogReporting<Key> {
+    threshold: usize,
+    // Gives each worker a report that already knows its key.
+    bind: BindBacklogReport<Key>,
+}
+
+#[derive(Clone)]
+struct WorkerBacklogReport {
+    threshold: usize,
+    report: BacklogReport,
+}
+
+enum WorkerSender {
+    Bounded(mpsc::Sender<Update>),
+    Unbounded(mpsc::UnboundedSender<Update>),
+}
+
+enum WorkerReceiver {
+    Bounded(mpsc::Receiver<Update>),
+    Unbounded(mpsc::UnboundedReceiver<Update>),
 }
 
 // TODO: it is allowed to return message as response on telegram request in
@@ -305,6 +439,10 @@ struct Worker {
 pub type UpdateHandler<Err> = dptree::Handler<'static, Result<(), Err>, DpHandlerDescription>;
 
 type DefaultHandler = Arc<dyn Fn(Arc<Update>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+type BacklogReport = Arc<dyn Fn(WorkerBacklog) + Send + Sync>;
+
+type BindBacklogReport<Key> = Arc<dyn Fn(&Key) -> BacklogReport + Send + Sync>;
 
 impl<R, Err> Dispatcher<R, Err, DefaultKey>
 where
@@ -317,8 +455,6 @@ where
     where
         Err: Debug,
     {
-        const DEFAULT_WORKER_QUEUE_SIZE: usize = 64;
-
         DispatcherBuilder {
             bot,
             dependencies: DependencyMap::new(),
@@ -329,7 +465,8 @@ where
             }),
             error_handler: LoggingErrorHandler::new(),
             ctrlc_handler: false,
-            worker_queue_size: DEFAULT_WORKER_QUEUE_SIZE,
+            worker_queue: None,
+            backlog_reporting: None,
             distribution_f: default_distribution_function,
         }
     }
@@ -430,6 +567,12 @@ where
     {
         self.state.start_dispatching();
 
+        let queue = self.worker_queue.unwrap_or(if update_listener.backpressure() {
+            WorkerQueue::Bounded(DEFAULT_WORKER_QUEUE_SIZE)
+        } else {
+            WorkerQueue::Unbounded
+        });
+
         let stream = update_listener.as_stream();
         tokio::pin!(stream);
 
@@ -443,7 +586,9 @@ where
 
             match res {
                 Either::Left(upd) => match upd {
-                    Some(upd) => self.process_update(upd, &update_listener_error_handler).await,
+                    Some(upd) => {
+                        self.process_update(upd, &update_listener_error_handler, queue).await
+                    }
                     None => break,
                 },
                 Either::Right(()) => {
@@ -474,6 +619,7 @@ where
         &mut self,
         update: Result<Update, LErr>,
         err_handler: &Arc<LErrHandler>,
+        queue: WorkerQueue,
     ) where
         LErrHandler: ErrorHandler<LErr>,
     {
@@ -489,20 +635,25 @@ where
                 }
 
                 let worker = match (self.distribution_f)(&upd) {
-                    Some(key) => self.workers.entry(key).or_insert_with(|| {
+                    Some(key) => self.workers.entry(key.clone()).or_insert_with(|| {
                         let deps = self.dependencies.clone();
                         let handler = Arc::clone(&self.handler);
                         let default_handler = Arc::clone(&self.default_handler);
                         let error_handler = Arc::clone(&self.error_handler);
+                        let backlog_report =
+                            self.backlog_reporting.as_ref().map(|reporting| WorkerBacklogReport {
+                                threshold: reporting.threshold,
+                                report: (reporting.bind)(&key),
+                            });
 
                         spawn_worker(
                             deps,
                             handler,
                             default_handler,
                             error_handler,
-                            Arc::clone(&self.current_number_of_active_workers),
-                            Arc::clone(&self.max_number_of_active_workers),
-                            self.worker_queue_size,
+                            self.active_workers.clone(),
+                            queue,
+                            backlog_report,
                         )
                     }),
                     None => self.default_worker.get_or_insert_with(|| {
@@ -511,16 +662,11 @@ where
                         let default_handler = Arc::clone(&self.default_handler);
                         let error_handler = Arc::clone(&self.error_handler);
 
-                        spawn_default_worker(
-                            deps,
-                            handler,
-                            default_handler,
-                            error_handler,
-                            self.worker_queue_size,
-                        )
+                        spawn_default_worker(deps, handler, default_handler, error_handler, queue)
                     }),
                 };
 
+                lock(&worker.queue).put(worker.backlog_report.as_ref());
                 worker.tx.send(upd).await.expect("TX is dead");
             }
             Err(err) => err_handler.clone().handle_error(err).await,
@@ -529,7 +675,7 @@ where
 
     async fn remove_inactive_workers_if_needed(&mut self) {
         let workers = self.workers.len();
-        let max = self.max_number_of_active_workers.load(Ordering::Relaxed) as usize;
+        let max = self.active_workers.max.load(Ordering::Relaxed) as usize;
 
         if workers <= max {
             return;
@@ -544,8 +690,7 @@ where
             .workers
             .iter()
             .filter(|(_, worker)| {
-                worker.tx.capacity() == self.worker_queue_size
-                    && worker.is_waiting.load(Ordering::Relaxed)
+                lock(&worker.queue).pending == 0 && worker.is_waiting.load(Ordering::Relaxed)
             })
             .map(|(k, _)| k)
             .cloned()
@@ -604,25 +749,29 @@ fn spawn_worker<Err>(
     handler: Arc<UpdateHandler<Err>>,
     default_handler: DefaultHandler,
     error_handler: Arc<dyn ErrorHandler<Err> + Send + Sync>,
-    current_number_of_active_workers: Arc<AtomicU32>,
-    max_number_of_active_workers: Arc<AtomicU32>,
-    queue_size: usize,
+    active_workers: ActiveWorkers,
+    queue: WorkerQueue,
+    backlog_report: Option<WorkerBacklogReport>,
 ) -> Worker
 where
     Err: Send + Sync + 'static,
 {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(queue_size);
+    let (tx, mut rx) = worker_channel(queue);
     let is_waiting = Arc::new(AtomicBool::new(true));
     let is_waiting_local = Arc::clone(&is_waiting);
+    let queue = Arc::new(Mutex::new(QueueState::default()));
+    let queue_local = Arc::clone(&queue);
+    let backlog_report_local = backlog_report.clone();
 
     let deps = Arc::new(deps);
 
     let handle = tokio::spawn(async move {
-        while let Some(update) = rx.recv().await {
+        while let Some(update) = rx.next().await {
             is_waiting_local.store(false, Ordering::Relaxed);
+            lock(&queue_local).take(backlog_report_local.as_ref());
             {
-                let current = current_number_of_active_workers.fetch_add(1, Ordering::Relaxed) + 1;
-                max_number_of_active_workers.fetch_max(current, Ordering::Relaxed);
+                let current = active_workers.current.fetch_add(1, Ordering::Relaxed) + 1;
+                active_workers.max.fetch_max(current, Ordering::Relaxed);
             }
 
             let deps = Arc::clone(&deps);
@@ -632,12 +781,12 @@ where
 
             handle_update(update, deps, handler, default_handler, error_handler).await;
 
-            current_number_of_active_workers.fetch_sub(1, Ordering::Relaxed);
+            active_workers.current.fetch_sub(1, Ordering::Relaxed);
             is_waiting_local.store(true, Ordering::Relaxed);
         }
     });
 
-    Worker { tx, handle, is_waiting }
+    Worker { tx, handle, is_waiting, queue, backlog_report }
 }
 
 fn spawn_default_worker<Err>(
@@ -645,16 +794,19 @@ fn spawn_default_worker<Err>(
     handler: Arc<UpdateHandler<Err>>,
     default_handler: DefaultHandler,
     error_handler: Arc<dyn ErrorHandler<Err> + Send + Sync>,
-    queue_size: usize,
+    queue: WorkerQueue,
 ) -> Worker
 where
     Err: Send + Sync + 'static,
 {
-    let (tx, rx) = tokio::sync::mpsc::channel(queue_size);
+    let (tx, rx) = worker_channel(queue);
+    let queue = Arc::new(Mutex::new(QueueState::default()));
+    let queue_local = Arc::clone(&queue);
 
     let deps = Arc::new(deps);
 
-    let handle = tokio::spawn(ReceiverStream::new(rx).for_each_concurrent(None, move |update| {
+    let handle = tokio::spawn(rx.for_each_concurrent(None, move |update| {
+        lock(&queue_local).take(None);
         let deps = Arc::clone(&deps);
         let handler = Arc::clone(&handler);
         let default_handler = Arc::clone(&default_handler);
@@ -663,7 +815,68 @@ where
         handle_update(update, deps, handler, default_handler, error_handler)
     }));
 
-    Worker { tx, handle, is_waiting: Arc::new(AtomicBool::new(true)) }
+    Worker { tx, handle, is_waiting: Arc::new(AtomicBool::new(true)), queue, backlog_report: None }
+}
+
+impl QueueState {
+    fn put(&mut self, backlog_report: Option<&WorkerBacklogReport>) {
+        self.pending += 1;
+        if let Some(WorkerBacklogReport { threshold, report }) = backlog_report {
+            if self.pending == *threshold && !self.backlogged {
+                self.backlogged = true;
+                report(WorkerBacklog::Reached(self.pending));
+            }
+        }
+    }
+
+    fn take(&mut self, backlog_report: Option<&WorkerBacklogReport>) {
+        self.pending -= 1;
+        if self.pending == 0 && self.backlogged {
+            self.backlogged = false;
+            if let Some(WorkerBacklogReport { report, .. }) = backlog_report {
+                report(WorkerBacklog::Cleared);
+            }
+        }
+    }
+}
+
+// A panic in a backlog report leaves the state consistent, so the lock is
+// taken even when poisoned.
+fn lock(queue: &Mutex<QueueState>) -> std::sync::MutexGuard<'_, QueueState> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn worker_channel(queue: WorkerQueue) -> (WorkerSender, WorkerReceiver) {
+    match queue {
+        WorkerQueue::Bounded(size) => {
+            let (tx, rx) = mpsc::channel(size);
+            (WorkerSender::Bounded(tx), WorkerReceiver::Bounded(rx))
+        }
+        WorkerQueue::Unbounded => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (WorkerSender::Unbounded(tx), WorkerReceiver::Unbounded(rx))
+        }
+    }
+}
+
+impl WorkerSender {
+    async fn send(&self, update: Update) -> Result<(), Update> {
+        match self {
+            Self::Bounded(tx) => tx.send(update).await.map_err(|e| e.0),
+            Self::Unbounded(tx) => tx.send(update).map_err(|e| e.0),
+        }
+    }
+}
+
+impl Stream for WorkerReceiver {
+    type Item = Update;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Update>> {
+        match self.get_mut() {
+            Self::Bounded(rx) => rx.poll_recv(cx),
+            Self::Unbounded(rx) => rx.poll_recv(cx),
+        }
+    }
 }
 
 async fn handle_update<Err>(
@@ -696,11 +909,17 @@ fn either<L, R>(x: future::Either<L, R>) -> Either<L, R> {
 }
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use std::{
+        convert::{identity, Infallible},
+        time::Duration,
+    };
 
     use teloxide_core::Bot;
+    use tokio::{sync::RwLock, time::error::Elapsed};
+    use tokio_stream::wrappers::UnboundedReceiverStream;
 
     use super::*;
+    use crate::{stop::mk_stop_token, update_listeners::StatefulListener};
 
     #[tokio::test]
     async fn test_tokio_spawn() {
@@ -715,5 +934,251 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    const BLOCKED: i64 = 1;
+    const OTHER: i64 = 2;
+    const MORE_THAN_A_QUEUE: i32 = 100;
+    const A_WHILE: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn without_backpressure_a_blocked_key_holds_back_only_itself() {
+        let mut harness = start(false, identity);
+        let guard = Arc::clone(&harness.gate).write_owned().await;
+
+        harness.send_to_blocked_then_others(MORE_THAN_A_QUEUE);
+        let others = [harness.next().await, harness.next().await];
+        assert!(others.contains(&(Some(OTHER), 1)), "{others:?}");
+        assert!(others.contains(&(None, 0)), "{others:?}");
+
+        drop(guard);
+        let blocked = harness.take(MORE_THAN_A_QUEUE).await;
+        assert_eq!(blocked, in_order(MORE_THAN_A_QUEUE));
+        harness.finish().await;
+    }
+
+    #[tokio::test]
+    async fn with_backpressure_a_full_queue_holds_back_every_key() {
+        let mut harness = start(true, identity);
+        a_full_queue_holds_back_every_key(&mut harness).await;
+    }
+
+    #[tokio::test]
+    async fn an_explicit_queue_overrides_the_listener() {
+        let mut harness =
+            start(false, |builder| builder.worker_queue_size(DEFAULT_WORKER_QUEUE_SIZE));
+        a_full_queue_holds_back_every_key(&mut harness).await;
+    }
+
+    async fn a_full_queue_holds_back_every_key(harness: &mut Harness) {
+        let guard = Arc::clone(&harness.gate).write_owned().await;
+
+        harness.send_to_blocked_then_others(MORE_THAN_A_QUEUE);
+        let while_blocked = tokio::time::timeout(A_WHILE, harness.handled.recv()).await;
+        assert!(matches!(while_blocked, Err(Elapsed { .. })), "{while_blocked:?}");
+
+        drop(guard);
+        let handled = harness.take(MORE_THAN_A_QUEUE + 2).await;
+        let blocked: Vec<_> =
+            handled.iter().filter(|(chat, _)| *chat == Some(BLOCKED)).copied().collect();
+        assert_eq!(blocked, in_order(MORE_THAN_A_QUEUE));
+        assert!(handled.contains(&(Some(OTHER), 1)), "{handled:?}");
+        assert!(handled.contains(&(None, 0)), "{handled:?}");
+    }
+
+    #[tokio::test]
+    async fn idle_workers_are_collected_and_busy_ones_are_not() {
+        for queue in [WorkerQueue::Bounded(DEFAULT_WORKER_QUEUE_SIZE), WorkerQueue::Unbounded] {
+            let (mut dispatcher, gate, mut handled) = dispatcher(identity);
+            let errors = LoggingErrorHandler::new();
+
+            dispatcher.process_update(Ok::<_, Infallible>(message(OTHER, 1)), &errors, queue).await;
+            next(&mut handled).await;
+            wait_until_idle(&dispatcher, OTHER).await;
+
+            let guard = Arc::clone(&gate).write_owned().await;
+            dispatcher
+                .process_update(Ok::<_, Infallible>(message(BLOCKED, 1)), &errors, queue)
+                .await;
+            dispatcher
+                .process_update(Ok::<_, Infallible>(message(BLOCKED, 2)), &errors, queue)
+                .await;
+
+            dispatcher.remove_inactive_workers().await;
+            assert!(dispatcher.workers.contains_key(&key_of(BLOCKED)), "{queue:?}");
+            assert!(!dispatcher.workers.contains_key(&key_of(OTHER)), "{queue:?}");
+
+            drop(guard);
+            next(&mut handled).await;
+            next(&mut handled).await;
+            wait_until_idle(&dispatcher, BLOCKED).await;
+            dispatcher.remove_inactive_workers().await;
+            assert!(dispatcher.workers.is_empty(), "{queue:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backlog_is_reported_when_reached_and_when_cleared() {
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let reported = Arc::clone(&reports);
+        let mut harness = start(false, move |builder| {
+            builder.on_worker_backlog(10, move |key: &DefaultKey, event| {
+                reported.lock().unwrap().push((key.clone(), event));
+            })
+        });
+        let guard = Arc::clone(&harness.gate).write_owned().await;
+
+        harness.send_to_blocked_then_others(30);
+        harness.next().await;
+        harness.next().await;
+        let reports_while_blocked = reports.lock().unwrap().clone();
+        assert_eq!(reports_while_blocked, vec![(key_of(BLOCKED), WorkerBacklog::Reached(10))]);
+
+        drop(guard);
+        harness.take(30).await;
+        let reports_after = reports.lock().unwrap().clone();
+        assert_eq!(
+            reports_after,
+            vec![
+                (key_of(BLOCKED), WorkerBacklog::Reached(10)),
+                (key_of(BLOCKED), WorkerBacklog::Cleared)
+            ]
+        );
+        harness.finish().await;
+    }
+
+    type Handled = (Option<i64>, i32);
+
+    struct Harness {
+        updates: mpsc::UnboundedSender<Update>,
+        handled: mpsc::UnboundedReceiver<Handled>,
+        gate: Arc<RwLock<()>>,
+        dispatching: tokio::task::JoinHandle<()>,
+    }
+
+    impl Harness {
+        fn send_to_blocked_then_others(&self, count: i32) {
+            (1..=count)
+                .map(|id| message(BLOCKED, id))
+                .chain([message(OTHER, 1), inline_query()])
+                .for_each(|update| self.updates.send(update).unwrap());
+        }
+
+        async fn next(&mut self) -> Handled {
+            next(&mut self.handled).await
+        }
+
+        async fn take(&mut self, count: i32) -> Vec<Handled> {
+            let mut taken = Vec::new();
+            for _ in 0..count {
+                taken.push(self.next().await);
+            }
+            taken
+        }
+
+        async fn finish(self) {
+            drop(self.updates);
+            self.dispatching.await.unwrap();
+        }
+    }
+    fn start(backpressure: bool, configure: impl FnOnce(Builder) -> Builder) -> Harness {
+        let (mut dispatcher, gate, handled) = dispatcher(configure);
+        let (updates, rx) = mpsc::unbounded_channel();
+        let (stop_token, _) = mk_stop_token();
+        let stream =
+            UnboundedReceiverStream::new(rx).map(Ok as fn(Update) -> Result<Update, Infallible>);
+        let listener =
+            StatefulListener::new((stream, stop_token), first, |state: &mut (_, StopToken)| {
+                state.1.clone()
+            });
+        let listener = if backpressure { listener } else { listener.without_backpressure() };
+        let dispatching = tokio::spawn(async move {
+            dispatcher.start_listening(listener, LoggingErrorHandler::new(), None).await;
+        });
+        Harness { updates, handled, gate, dispatching }
+    }
+
+    type Builder = DispatcherBuilder<Bot, Infallible, DefaultKey>;
+    type TestDispatcher = Dispatcher<Bot, Infallible, DefaultKey>;
+
+    fn dispatcher(
+        configure: impl FnOnce(Builder) -> Builder,
+    ) -> (TestDispatcher, Arc<RwLock<()>>, mpsc::UnboundedReceiver<Handled>) {
+        let gate = Arc::new(RwLock::new(()));
+        let (log, handled) = mpsc::unbounded_channel::<Handled>();
+        let builder = Dispatcher::builder(Bot::new(""), handler())
+            .dependencies(dptree::deps![Arc::clone(&gate), log]);
+        (configure(builder).build(), gate, handled)
+    }
+
+    /// Records every update it handles, after waiting for the gate if the
+    /// update belongs to the blocked chat.
+    fn handler() -> UpdateHandler<Infallible> {
+        dptree::endpoint(
+            |update: Update, gate: Arc<RwLock<()>>, log: mpsc::UnboundedSender<Handled>| async move {
+                let chat = update.chat().map(|chat| chat.id.0);
+                if chat == Some(BLOCKED) {
+                    drop(gate.read().await);
+                }
+                let id = match &update.kind {
+                    UpdateKind::Message(message) => message.id.0,
+                    _ => 0,
+                };
+                log.send((chat, id)).unwrap();
+                Ok(())
+            },
+        )
+    }
+
+    async fn next(handled: &mut mpsc::UnboundedReceiver<Handled>) -> Handled {
+        tokio::time::timeout(Duration::from_secs(5), handled.recv())
+            .await
+            .expect("no update was handled in time")
+            .expect("the handler is gone")
+    }
+
+    async fn wait_until_idle(dispatcher: &TestDispatcher, chat: i64) {
+        let worker = &dispatcher.workers[&key_of(chat)];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !worker.is_waiting.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker didn't become idle in time");
+    }
+
+    fn in_order(count: i32) -> Vec<Handled> {
+        (1..=count).map(|id| (Some(BLOCKED), id)).collect()
+    }
+
+    fn key_of(chat: i64) -> DefaultKey {
+        default_distribution_function(&message(chat, 1)).unwrap()
+    }
+
+    fn first<A, B>(state: &mut (A, B)) -> &mut A {
+        &mut state.0
+    }
+
+    fn message(chat: i64, id: i32) -> Update {
+        parse(&format!(
+            r#"{{"update_id": 1, "message": {{"message_id": {id}, "date": 0,
+                "chat": {{"id": {chat}, "type": "private", "first_name": "Tester"}},
+                "from": {{"id": {chat}, "is_bot": false, "first_name": "Tester"}},
+                "text": "hi"}}}}"#
+        ))
+    }
+
+    fn inline_query() -> Update {
+        parse(
+            r#"{"update_id": 1, "inline_query": {"id": "1", "query": "", "offset": "",
+                "from": {"id": 3, "is_bot": false, "first_name": "Tester"}}}"#,
+        )
+    }
+
+    fn parse(json: &str) -> Update {
+        let update: Update = serde_json::from_str(json).unwrap();
+        assert!(!matches!(update.kind, UpdateKind::Error(_)), "{:?}", update.kind);
+        update
     }
 }

@@ -91,6 +91,24 @@ pub trait UpdateListener:
     fn hint_allowed_updates(&mut self, hint: &mut dyn Iterator<Item = AllowedUpdate>) {
         let _ = hint;
     }
+
+    /// Whether updates wait at Telegram while the consumer of this listener
+    /// falls behind.
+    ///
+    /// [`Polling`] asks for the next updates only after the previous ones were
+    /// taken, so a slow consumer slows down the requests. A webhook listener
+    /// answers each request at once and keeps the updates until they are
+    /// taken, however many they are.
+    ///
+    /// [`Dispatcher`] uses this to size its per-key queues when none was set:
+    /// a bounded queue is useful backpressure in the first case, while in the
+    /// second it only moves the backlog in front of the dispatcher, where it
+    /// holds up the updates of every key.
+    ///
+    /// [`Dispatcher`]: crate::dispatching::Dispatcher
+    fn backpressure(&self) -> bool {
+        true
+    }
 }
 
 /// [`UpdateListener`]'s supertrait/extension.
